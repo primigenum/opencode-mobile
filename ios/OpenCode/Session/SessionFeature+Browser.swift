@@ -231,12 +231,13 @@ extension SessionFeature {
       // A read queued behind this one may find more: only the last answer
       // makes the family fresh, so leaving and coming back still reads it.
       let applied = applyFamily(&state, family, isLatest: !queued)
+      let mediaLive = requestSessionMediaLiveRefresh(state)
       // After applying: a new read forgets the run changes this one keeps.
-      return queued ? .merge(applied, refreshFamily(&state)) : applied
+      return queued ? .merge(applied, refreshFamily(&state)) : .merge(applied, mediaLive)
 
     case let .familyResponse(.failure(error)):
       AppLog.network.notice("Family read failed: \(error.logSummary)")
-      let queued = state.familyRead.finish() ? refreshFamily(&state) : .none
+      let queued = state.familyRead.finish() ? refreshFamily(&state, live: false) : .none
       guard state.requestsConnectionIsAvailable, state.pendingWorkPollSeconds == nil else { return queued }
       return .merge(queued, pollPendingWork(&state))
 
@@ -360,29 +361,34 @@ extension SessionFeature {
   }
 
   /// Reads the family again. `coalescing`: while a read is in flight, one
-  /// more follows it instead of this replacing it.
-  func refreshFamily(_ state: inout State, coalescing: Bool = false) -> Effect<Action> {
+  /// more follows it instead of this replacing it. `live`: this read also
+  /// signals Session Media (a failed read's queued retry does not).
+  func refreshFamily(_ state: inout State, coalescing: Bool = false, live: Bool = true) -> Effect<Action> {
+    let mediaLive = live ? requestSessionMediaLiveRefresh(state) : .none
     guard let rootID = state.familyRootID,
-          let root = state.familySessions.first(where: { $0.id == rootID }) else { return .none }
+          let root = state.familySessions.first(where: { $0.id == rootID }) else { return mediaLive }
     if coalescing {
-      guard state.familyRead.request() else { return .none }
+      guard state.familyRead.request() else { return mediaLive }
     } else {
       state.familyRead.restart()
     }
     // The new read's active status postdates every change seen so far.
     state.familyRunChanges = [:]
     let server = state.server
-    return .run { send in
-      do throws(OpenCodeClientError) {
-        let family = try await openCodeClient.sessionFamily(server, root)
-        guard !Task.isCancelled else { return }
-        await send(.familyResponse(.success(family)))
-      } catch {
-        guard !Task.isCancelled else { return }
-        await send(.familyResponse(.failure(error)))
+    return .merge(
+      mediaLive,
+      .run { send in
+        do throws(OpenCodeClientError) {
+          let family = try await openCodeClient.sessionFamily(server, root)
+          guard !Task.isCancelled else { return }
+          await send(.familyResponse(.success(family)))
+        } catch {
+          guard !Task.isCancelled else { return }
+          await send(.familyResponse(.failure(error)))
+        }
       }
-    }
-    .cancellable(id: CancelID.familyRefresh, cancelInFlight: true)
+      .cancellable(id: CancelID.familyRefresh, cancelInFlight: true)
+    )
   }
 
   func refreshShells(_ state: inout State) -> Effect<Action> {

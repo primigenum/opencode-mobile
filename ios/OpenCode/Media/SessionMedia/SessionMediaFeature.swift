@@ -25,6 +25,48 @@ nonisolated enum SessionMediaLayout: String, CaseIterable, Equatable, Sendable {
   }
 }
 
+/// Bookkeeping for re-reading `loaded` while the sheet is open: one debounced
+/// pass at a time and at most one queued behind it. Effect state, so tests
+/// compare it as always equal and assert the actions it produces instead.
+nonisolated struct SessionMediaLiveRefresh: Equatable, Sendable {
+  private(set) var generation = 0
+  private(set) var isScheduled = false
+  private(set) var isInFlight = false
+  private(set) var isPending = false
+
+  static func == (lhs: SessionMediaLiveRefresh, rhs: SessionMediaLiveRefresh) -> Bool { true }
+
+  /// A new request: schedules a fresh generation, or queues one behind the
+  /// pass in flight without disturbing it.
+  mutating func request() {
+    guard !isInFlight else {
+      isPending = true
+      return
+    }
+    generation += 1
+    isScheduled = true
+  }
+
+  /// The timer for `generation` fired: whether it is still the scheduled one.
+  /// Marking the pass in flight lets the parent hand it the current rows.
+  mutating func due(_ generation: Int) -> Bool {
+    guard isScheduled, self.generation == generation else { return false }
+    isScheduled = false
+    isInFlight = true
+    return true
+  }
+
+  /// The pass finished: whether a queued request now schedules the next one.
+  mutating func finish() -> Bool {
+    isInFlight = false
+    guard isPending else { return false }
+    isPending = false
+    generation += 1
+    isScheduled = true
+    return true
+  }
+}
+
 @Reducer
 struct SessionMediaFeature {
   @ObservableState
@@ -53,6 +95,8 @@ struct SessionMediaFeature {
     var fileChecks: [String: AgentFileCheck] = [:]
     /// Paths whose check has started: each is checked once a sheet.
     var requestedChecks: Set<String> = []
+    /// Live re-reads of `loaded` while the sheet is open (effect bookkeeping).
+    @ObservationStateIgnored var liveRefresh = SessionMediaLiveRefresh()
     /// Everything shared, newest first.
     private(set) var items: [SessionMediaItem] = []
 
@@ -135,6 +179,8 @@ struct SessionMediaFeature {
 
   /// 8 pages of 80 messages (`OpenCodeClient.historyPageLimit`).
   static let maxHistoryPages = 8
+  /// How long live triggers settle before one re-read of the session's rows.
+  static let liveRefreshDelay: Duration = .milliseconds(400)
 
   enum Action: BindableAction, Equatable {
     case binding(BindingAction<State>)
@@ -142,6 +188,10 @@ struct SessionMediaFeature {
     case historyResponse(cursor: String?, Result<OpenCodeTranscriptPage, OpenCodeClientError>)
     case retryTapped
     case filesChecked([String: AgentFileCheck])
+    /// The session's current rows, replacing `loaded` while keeping `earlier`.
+    case loadedRowsUpdated([OpenCodeTranscriptItem])
+    case liveRefreshRequested
+    case liveRefreshDue(generation: Int)
     case linkTapped(URL)
     case delegate(Delegate)
 
@@ -152,12 +202,13 @@ struct SessionMediaFeature {
     }
   }
 
-  nonisolated enum CancelID: Hashable, Sendable { case history }
+  nonisolated enum CancelID: Hashable, Sendable { case history, liveRefresh }
 
   @Dependency(\.openCodeClient) var openCodeClient
   @Dependency(\.agentFileCheck) var agentFileCheck
   @Dependency(\.mediaAvailability) var mediaAvailability
   @Dependency(\.haptics) var haptics
+  @Dependency(\.continuousClock) var clock
 
   var body: some Reducer<State, Action> {
     BindingReducer()
@@ -211,6 +262,22 @@ struct SessionMediaFeature {
         state.reindex()
         return .none
 
+      case let .loadedRowsUpdated(rows):
+        state.loaded = rows
+        state.reindex()
+        let checks = checkFiles(&state)
+        guard state.liveRefresh.finish() else { return checks }
+        return .merge(checks, scheduleLiveRefresh(state))
+
+      case .liveRefreshRequested:
+        state.liveRefresh.request()
+        return scheduleLiveRefresh(state)
+
+      case let .liveRefreshDue(generation):
+        guard state.liveRefresh.due(generation) else { return .none }
+        // The parent hands over the session's current rows next.
+        return .none
+
       case let .linkTapped(url):
         return .send(.delegate(.openLink(url)))
       }
@@ -261,6 +328,18 @@ struct SessionMediaFeature {
       }
       await send(.filesChecked(results))
     }
+  }
+
+  /// Schedules the next live pass `liveRefreshDelay` from now, replacing any
+  /// timer already waiting.
+  private func scheduleLiveRefresh(_ state: State) -> Effect<Action> {
+    guard state.liveRefresh.isScheduled else { return .none }
+    let generation = state.liveRefresh.generation
+    return .run { send in
+      try await clock.sleep(for: Self.liveRefreshDelay)
+      await send(.liveRefreshDue(generation: generation))
+    }
+    .cancellable(id: CancelID.liveRefresh, cancelInFlight: true)
   }
 
   private func readPage(cursor: String?, pagesRead: Int, _ state: inout State) -> Effect<Action> {

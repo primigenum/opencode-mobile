@@ -30,12 +30,45 @@ extension SessionFeature {
       if state.activePicker == .media { state.activePicker = nil }
       return .send(.linkTapped(url))
 
+    case let .sessionMedia(.presented(.liveRefreshDue(generation))):
+      // The sheet marked this pass in flight; hand it the rows the session
+      // shows now, unless the screen moved to another session meanwhile.
+      guard let media = state.sessionMedia,
+            media.sessionID == state.session?.id,
+            media.liveRefresh.isInFlight,
+            media.liveRefresh.generation == generation
+      else { return .none }
+      return .send(.sessionMedia(.presented(.loadedRowsUpdated(state.itemsWithoutFailedSends))))
+
     case .sessionMedia:
       return .none
 
     default:
       passes = true
       return .none
+    }
+  }
+
+  /// Asks an open Session Media sheet to re-read the rows the session shows.
+  /// The sheet debounces and queues at most one pass behind the one in flight;
+  /// nothing is scheduled while the sheet is closed.
+  func requestSessionMediaLiveRefresh(_ state: State) -> Effect<Action> {
+    guard state.activePicker == .media,
+          let media = state.sessionMedia,
+          media.sessionID == state.session?.id
+    else { return .none }
+    return .send(.sessionMedia(.presented(.liveRefreshRequested)))
+  }
+}
+
+nonisolated extension SessionFeature.RefreshReason {
+  /// Reasons the transcript's rows may have changed: Session Media re-reads
+  /// them. Watchdog and snapshot reads only confirm what a content event
+  /// already brought, so they don't churn the sheet.
+  var triggersSessionMediaLive: Bool {
+    switch self {
+    case .invalidation, .settlement, .runState, .reconnect, .resume, .open: true
+    case .watchdog, .snapshot: false
     }
   }
 }
