@@ -252,12 +252,12 @@ private struct SessionMediaList: UIViewRepresentable {
     collectionView.accessibilityIdentifier = "session-media-list"
     collectionView.delegate = context.coordinator
     context.coordinator.configure(collectionView)
-    context.coordinator.update(self, animated: false)
+    context.coordinator.update(self, collectionView: collectionView, animated: false)
     return collectionView
   }
 
   func updateUIView(_ collectionView: UICollectionView, context: Context) {
-    context.coordinator.update(self, animated: collectionView.window != nil)
+    context.coordinator.update(self, collectionView: collectionView, animated: collectionView.window != nil)
   }
 
   @MainActor
@@ -303,7 +303,7 @@ private struct SessionMediaList: UIViewRepresentable {
       self.dataSource = dataSource
     }
 
-    func update(_ list: SessionMediaList, animated: Bool) {
+    func update(_ list: SessionMediaList, collectionView: UICollectionView, animated: Bool) {
       onSelect = list.onSelect
       server = list.server
       directory = list.directory
@@ -316,6 +316,10 @@ private struct SessionMediaList: UIViewRepresentable {
       if revealed { changed = nextOrder.filter { itemsByID[$0] != nil } }
       guard nextOrder != order || !changed.isEmpty || footer != list.footer else { return }
       let footerChanged = footer != list.footer
+      let prepended = SessionMediaGrid.isPrepended(old: order, new: nextOrder)
+      let anchor = animated && prepended
+        ? SessionMediaScrollAnchor.capture(collectionView) { dataSource?.itemIdentifier(for: $0) }
+        : nil
       itemsByID = next
       footer = list.footer
       var snapshot = NSDiffableDataSourceSnapshot<Int, String>()
@@ -325,7 +329,11 @@ private struct SessionMediaList: UIViewRepresentable {
       if footerChanged { snapshot.reloadSections([0]) }
       let structural = nextOrder != order
       order = nextOrder
-      dataSource?.apply(snapshot, animatingDifferences: animated && structural)
+      dataSource?.apply(snapshot, animatingDifferences: animated && structural && !prepended)
+      if let anchor {
+        collectionView.layoutIfNeeded()
+        anchor.restore(collectionView) { dataSource?.indexPath(for: $0) }
+      }
     }
 
     func collectionView(_ collectionView: UICollectionView, shouldSelectItemAt indexPath: IndexPath) -> Bool {
@@ -431,6 +439,9 @@ struct SessionMediaCard: View {
   /// for a file whose tile hasn't read it.
   static func filePreview(of item: SessionMediaItem, server: OpenCodeServer, directory: String?) -> UIImage? {
     guard case let .file(reference) = item.mediaPage, reference.kind == .image || reference.kind == .video else { return nil }
+    @Dependency(\.sessionMediaTileCache) var tiles
+    let key = SessionMediaTileCache.fileKey(reference, server: server, directory: directory)
+    if let cached = tiles.preview(forKey: key)?.image { return cached }
     return SessionMediaTileLoader.cached(reference, server: server, directory: directory)?.image
   }
 
@@ -496,11 +507,14 @@ struct SessionMediaCard: View {
 private struct SessionMediaThumbnail: View {
   let attachment: OpenCodeImageAttachment
   let server: OpenCodeServer
+  @Dependency(\.sessionMediaTileCache) private var tiles
   @State private var loaded: UIImage?
   @State private var failed = false
 
+  private var key: String { SessionMediaTileCache.imageKey(attachment, server: server) }
+
   var body: some View {
-    let image = loaded ?? SessionMediaTile.heldImage(attachment)
+    let image = loaded ?? tiles.preview(forKey: key)?.image ?? SessionMediaTile.heldImage(attachment)
     ZStack {
       Color(.tertiarySystemFill)
       if let image {
@@ -515,12 +529,19 @@ private struct SessionMediaThumbnail: View {
     .accessibilityHidden(true)
     .task(id: attachment.mediaHash ?? attachment.id) {
       failed = false
+      if let cached = tiles.preview(forKey: key)?.image {
+        loaded = cached
+        return
+      }
       guard SessionMediaTile.heldImage(attachment) == nil, !attachment.isUnavailable else { return }
       let result = await MediaReferenceResolver.loadImage(server: server, attachment: attachment, maxLongEdge: SessionMediaTile.heldImageEdge)
       guard !Task.isCancelled else { return }
       switch result {
-      case let .success(image): loaded = image
-      case .failure: failed = true
+      case let .success(image):
+        tiles.insert(SessionMediaTilePreview(image: image, duration: nil), forKey: key)
+        loaded = image
+      case .failure:
+        failed = true
       }
     }
     .onDisappear { loaded = nil }

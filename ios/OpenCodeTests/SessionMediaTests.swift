@@ -206,7 +206,7 @@ struct SessionMediaTests {
     ]
     let months = SessionMediaMonth.group(items, now: now, calendar: calendar)
     #expect(months.map(\.title) == ["Earlier", "This Month", "October", "December 2025"])
-    #expect(months.map(\.id) == ["undated", "2026-11", "2026-10", "2025-12"])
+    #expect(months.map(\.id) == ["month-undated", "month-2026-11", "month-2026-10", "month-2025-12"])
     // A row with no time of its own (a tool's part) joins the month before it.
     #expect(months[1].items.map(\.id) == ["today", "today-tool"])
     #expect(months.flatMap(\.items) == items)

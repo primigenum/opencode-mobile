@@ -9,7 +9,9 @@ import UIKit
 /// message was sent in (OpenCode IDs carry their time). An item with no time
 /// of its own (an app-made ID) joins the month of the item before it.
 nonisolated struct SessionMediaMonth: Equatable, Sendable, Identifiable {
-  /// `yyyy-MM`, or `undated` when nothing before it had a time either.
+  /// `month-yyyy-MM`, `month-undated` when nothing before it had a time
+  /// either, or a run counter suffix (`month-yyyy-MM-2`) for a repeated,
+  /// non-adjacent run of the same month.
   var id: String
   var title: String
   var items: [SessionMediaItem]
@@ -17,6 +19,8 @@ nonisolated struct SessionMediaMonth: Equatable, Sendable, Identifiable {
   static func group(_ items: [SessionMediaItem], now: Date, calendar: Calendar = .current) -> [SessionMediaMonth] {
     var months: [SessionMediaMonth] = []
     var last: (id: String, title: String)?
+    var lastBase: String?
+    var seen: [String: Int] = [:]
     for item in items {
       let key: (id: String, title: String)
       if let date = TranscriptTimeStamps.date(ofID: item.rowID, now: now) {
@@ -25,10 +29,17 @@ nonisolated struct SessionMediaMonth: Equatable, Sendable, Identifiable {
         key = last ?? ("undated", "Earlier")
       }
       last = key
-      if months.last?.id == key.id {
+      let base = "month-" + key.id
+      if lastBase == base {
         months[months.count - 1].items.append(item)
       } else {
-        months.append(SessionMediaMonth(id: key.id, title: key.title, items: [item]))
+        // A stable key per calendar month: prepending rows above leaves existing
+        // sections' ids alone; a repeated non-adjacent run gets a suffix so the
+        // diffable snapshot never sees duplicate section ids.
+        let run = (seen[base] ?? 0) + 1
+        seen[base] = run
+        months.append(SessionMediaMonth(id: run == 1 ? base : "\(base)-\(run)", title: key.title, items: [item]))
+        lastBase = base
       }
     }
     return months
@@ -288,12 +299,13 @@ struct SessionMediaTile: View {
   let item: SessionMediaItem
   let server: OpenCodeServer
   let directory: String?
-  var isPressed = false
+  @Dependency(\.sessionMediaTileCache) private var tileCache
   @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
   @Environment(\.colorSchemeContrast) private var contrast
-  /// Held only while on screen; the cache keeps what it has room for.
-  @State private var preview: SessionMediaTilePreview?
-  @State private var loadedThumbnail: UIImage?
+  /// This read's answer; cleared on disappear while the tile cache keeps the
+  /// picture, so a reused or reconfigured cell paints it on its first frame.
+  @State private var loaded: SessionMediaTilePreview?
+  @State private var loadedID: String?
   @State private var loadFailed = false
 
   @State private var hasDarkInk = false
@@ -311,14 +323,17 @@ struct SessionMediaTile: View {
     reference?.kind ?? .image
   }
 
+  private var itemKey: String? {
+    SessionMediaTileCache.key(for: item, server: server, directory: directory)
+  }
+
   var body: some View {
     let shape = RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous)
-    let shown = preview ?? reference.flatMap { SessionMediaTileLoader.cached($0, server: server, directory: directory) }
+    let shown = shownPreview
     Color.clear
       .aspectRatio(1, contentMode: .fit)
       .overlay { picture(shown) }
       .overlay(alignment: .bottomLeading) { badge(shown) }
-      .overlay { if isPressed { Color.black.opacity(0.18) } }
       .background {
         if hasDarkInk {
           InlineImageBacking(hasDarkInk: true)
@@ -347,18 +362,29 @@ struct SessionMediaTile: View {
         if hasDarkInk != dark { hasDarkInk = dark }
       }
       .onDisappear {
-        preview = nil
-        loadedThumbnail = nil
+        loaded = nil
+        loadedID = nil
         hasDarkInk = false
       }
   }
 
-  private func shownImage(_ shown: SessionMediaTilePreview?) -> UIImage? {
+  /// The cache answers synchronously first, then the view's own last read,
+  /// then the shared caches (a held image, the file loader's memory).
+  private var shownPreview: SessionMediaTilePreview? {
+    if let key = itemKey, let cached = tileCache.preview(forKey: key) { return cached }
+    if loadedID == item.id, let loaded { return loaded }
     switch item.mediaPage {
-    case let .image(attachment): loadedThumbnail ?? Self.heldImage(attachment)
-    case .file: shown?.image
-    case nil: nil
+    case let .image(attachment):
+      return Self.heldImage(attachment).map { SessionMediaTilePreview(image: $0, duration: nil) }
+    case let .file(reference):
+      return SessionMediaTileLoader.cached(reference, server: server, directory: directory)
+    case nil:
+      return nil
     }
+  }
+
+  private func shownImage(_ shown: SessionMediaTilePreview?) -> UIImage? {
+    shown?.image
   }
 
   @concurrent
@@ -376,7 +402,7 @@ struct SessionMediaTile: View {
   private func picture(_ shown: SessionMediaTilePreview?) -> some View {
     switch item.mediaPage {
     case let .image(attachment):
-      if let image = loadedThumbnail ?? Self.heldImage(attachment) {
+      if let image = shown?.image ?? Self.heldImage(attachment) {
         // The viewer flies out of this view and back into it.
         MediaThumbnail(image: image, ids: [attachment.id], cornerRadius: Self.cornerRadius)
       } else if attachment.isUnavailable {
@@ -447,23 +473,45 @@ struct SessionMediaTile: View {
 
   private func load() async {
     loadFailed = false
+    if let key = itemKey, let hit = tileCache.preview(forKey: key), hit.image != nil || kind == .audio {
+      loaded = hit
+      loadedID = item.id
+      return
+    }
     switch item.mediaPage {
     case let .image(attachment):
-      guard Self.heldImage(attachment) == nil, !attachment.isUnavailable else { return }
+      if let held = Self.heldImage(attachment) {
+        store(SessionMediaTilePreview(image: held, duration: nil))
+        return
+      }
+      guard !attachment.isUnavailable else { return }
       let result = await MediaReferenceResolver.loadImage(server: server, attachment: attachment, maxLongEdge: Self.heldImageEdge)
       guard !Task.isCancelled else { return }
       switch result {
-      case let .success(image): loadedThumbnail = image
-      case .failure: loadFailed = true
+      case let .success(image):
+        store(SessionMediaTilePreview(image: image, duration: nil))
+      case .failure:
+        loadFailed = true
       }
     case let .file(reference):
-      let loaded = await SessionMediaTileLoader.load(reference, server: server, directory: directory)
+      let preview = await SessionMediaTileLoader.load(reference, server: server, directory: directory)
       guard !Task.isCancelled else { return }
-      preview = loaded
-      loadFailed = loaded?.image == nil
+      if let preview {
+        store(preview)
+      } else {
+        loaded = nil
+        loadedID = item.id
+      }
+      loadFailed = preview?.image == nil
     case nil:
       break
     }
+  }
+
+  private func store(_ preview: SessionMediaTilePreview) {
+    loaded = preview
+    loadedID = item.id
+    if let key = itemKey { tileCache.insert(preview, forKey: key) }
   }
 }
 
@@ -535,6 +583,12 @@ struct SessionMediaGrid: UIViewRepresentable {
     max(1, Int((width - 2 * inset + gutter) / (minimumTile + gutter)))
   }
 
+  /// Rows prepended above what was shown leave every previous row as an exact
+  /// suffix: a live update arriving at the top of the session.
+  static func isPrepended(old: [String], new: [String]) -> Bool {
+    !old.isEmpty && new.count > old.count && new.suffix(old.count).elementsEqual(old)
+  }
+
   func makeCoordinator() -> Coordinator { Coordinator() }
 
   func makeUIView(context: Context) -> UICollectionView {
@@ -580,12 +634,16 @@ struct SessionMediaGrid: UIViewRepresentable {
     collectionView.accessibilityIdentifier = "session-media-grid"
     collectionView.delegate = coordinator
     coordinator.configure(collectionView)
-    coordinator.update(self, animated: false)
+    coordinator.update(self, collectionView: collectionView, animated: false)
     return collectionView
   }
 
   func updateUIView(_ collectionView: UICollectionView, context: Context) {
-    context.coordinator.update(self, animated: collectionView.window != nil)
+    context.coordinator.update(self, collectionView: collectionView, animated: collectionView.window != nil)
+  }
+
+  static func dismantleUIView(_ uiView: UICollectionView, coordinator: Coordinator) {
+    coordinator.dismantle()
   }
 
   @MainActor
@@ -597,16 +655,24 @@ struct SessionMediaGrid: UIViewRepresentable {
     private var server: OpenCodeServer?
     private var directory: String?
     private var onSelect: (SessionMediaItem) -> Void = { _ in }
+    @Dependency(\.sessionMediaTileCache) private var tileCache
+    /// Tiles on screen, by cell, so their pictures stay pinned while shown.
+    private var displayedCells: [ObjectIdentifier: String] = [:]
+    private var prefetchTasks: [String: Task<Void, Never>] = [:]
+    private var prefetchTokens: [String: UUID] = [:]
 
     func configure(_ collectionView: UICollectionView) {
       let cell = UICollectionView.CellRegistration<UICollectionViewCell, String> { [weak self] cell, _, id in
         guard let self, let item = self.itemsByID[id], let server = self.server else { return }
         let directory = self.directory
+        // Built once per dequeue: a highlight change only dims the cell, it
+        // never rebuilds `UIHostingConfiguration` and the hosted tile's state.
+        cell.contentConfiguration = UIHostingConfiguration {
+          SessionMediaTile(item: item, server: server, directory: directory)
+        }
+        .margins(.all, 0)
         cell.configurationUpdateHandler = { cell, state in
-          cell.contentConfiguration = UIHostingConfiguration {
-            SessionMediaTile(item: item, server: server, directory: directory, isPressed: state.isHighlighted)
-          }
-          .margins(.all, 0)
+          cell.contentView.alpha = state.isHighlighted ? 0.78 : 1
         }
         cell.isAccessibilityElement = false
         cell.accessibilityIdentifier = "session-media-tile"
@@ -648,7 +714,7 @@ struct SessionMediaGrid: UIViewRepresentable {
       self.dataSource = dataSource
     }
 
-    func update(_ grid: SessionMediaGrid, animated: Bool) {
+    func update(_ grid: SessionMediaGrid, collectionView: UICollectionView, animated: Bool) {
       onSelect = grid.onSelect
       server = grid.server
       directory = grid.directory
@@ -656,7 +722,12 @@ struct SessionMediaGrid: UIViewRepresentable {
       let next = Dictionary(items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
       let changed = items.map(\.id).filter { id in itemsByID[id].map { $0 != next[id] } ?? false }
       guard grid.months != months || footer != grid.footer else { return }
+      let oldIDs = months.flatMap(\.items).map(\.id)
+      let prepended = SessionMediaGrid.isPrepended(old: oldIDs, new: items.map(\.id))
       let structural = Self.shape(grid.months) != Self.shape(months)
+      let anchor = animated && prepended
+        ? SessionMediaScrollAnchor.capture(collectionView) { dataSource?.itemIdentifier(for: $0) }
+        : nil
       months = grid.months
       itemsByID = next
       footer = grid.footer
@@ -666,7 +737,107 @@ struct SessionMediaGrid: UIViewRepresentable {
         snapshot.appendItems(month.items.map(\.id), toSection: month.id)
       }
       snapshot.reconfigureItems(changed)
-      dataSource?.apply(snapshot, animatingDifferences: animated && structural)
+      dataSource?.apply(snapshot, animatingDifferences: animated && structural && !prepended)
+      if let anchor {
+        collectionView.layoutIfNeeded()
+        anchor.restore(collectionView) { dataSource?.indexPath(for: $0) }
+      }
+      updatePrefetch(collectionView)
+    }
+
+    func collectionView(_ collectionView: UICollectionView, willDisplay cell: UICollectionViewCell, forItemAt indexPath: IndexPath) {
+      let identity = ObjectIdentifier(cell)
+      if let previous = displayedCells.removeValue(forKey: identity) { unpinIfUnused(previous) }
+      if let id = dataSource?.itemIdentifier(for: indexPath), let item = itemsByID[id], let key = tileKey(for: item) {
+        tileCache.pin(key)
+        displayedCells[identity] = key
+      }
+      updatePrefetch(collectionView)
+    }
+
+    func collectionView(_ collectionView: UICollectionView, didEndDisplaying cell: UICollectionViewCell, forItemAt indexPath: IndexPath) {
+      if let key = displayedCells.removeValue(forKey: ObjectIdentifier(cell)) { unpinIfUnused(key) }
+      updatePrefetch(collectionView)
+    }
+
+    /// Cancels the bounded read-ahead around the visible tiles and unpins what
+    /// was on screen; the cache keeps whatever it held.
+    func dismantle() {
+      for task in prefetchTasks.values { task.cancel() }
+      prefetchTasks.removeAll()
+      prefetchTokens.removeAll()
+      for key in Set(displayedCells.values) { tileCache.unpin(key) }
+      displayedCells.removeAll()
+    }
+
+    private func unpinIfUnused(_ key: String) {
+      guard !displayedCells.values.contains(key) else { return }
+      tileCache.unpin(key)
+    }
+
+    private func tileKey(for item: SessionMediaItem) -> String? {
+      guard let server else { return nil }
+      return SessionMediaTileCache.key(for: item, server: server, directory: directory)
+    }
+
+    /// Reads the pictures just outside the visible range: held images not in
+    /// memory yet and image files, bounded by `sessionMediaPrefetchRange`.
+    private func updatePrefetch(_ collectionView: UICollectionView) {
+      guard collectionView.window != nil, let server else { return }
+      let visible = collectionView.indexPathsForVisibleItems.sorted().compactMap { dataSource?.itemIdentifier(for: $0) }
+      let shown = months.flatMap(\.items)
+      var targets: [String: SessionMediaItem] = [:]
+      for item in sessionMediaPrefetchRange(items: shown, visibleKeys: visible) {
+        guard let key = tileKey(for: item), Self.prefetchesPicture(item), !tileCache.has(key) else { continue }
+        targets[key] = item
+      }
+      for (key, task) in prefetchTasks where targets[key] == nil {
+        task.cancel()
+        prefetchTasks[key] = nil
+        prefetchTokens[key] = nil
+      }
+      let directory = directory
+      let cache = tileCache
+      for (key, item) in targets where prefetchTasks[key] == nil {
+        let token = UUID()
+        prefetchTokens[key] = token
+        prefetchTasks[key] = Task { [weak self] in
+          await Self.prefetchPicture(item, key: key, server: server, directory: directory, cache: cache)
+          guard let self, self.prefetchTokens[key] == token else { return }
+          self.prefetchTasks[key] = nil
+          self.prefetchTokens[key] = nil
+        }
+      }
+    }
+
+    private static func prefetchesPicture(_ item: SessionMediaItem) -> Bool {
+      switch item.mediaPage {
+      case let .image(attachment):
+        !attachment.isUnavailable && SessionMediaTile.heldImage(attachment) == nil
+      case let .file(reference):
+        reference.kind == .image
+      case nil:
+        false
+      }
+    }
+
+    private static func prefetchPicture(
+      _ item: SessionMediaItem, key: String, server: OpenCodeServer, directory: String?, cache: SessionMediaTileCache
+    ) async {
+      switch item.mediaPage {
+      case let .image(attachment):
+        let result = await MediaReferenceResolver.loadImage(
+          server: server, attachment: attachment, maxLongEdge: SessionMediaTile.heldImageEdge
+        )
+        guard !Task.isCancelled, case let .success(image) = result else { return }
+        cache.insert(SessionMediaTilePreview(image: image, duration: nil), forKey: key)
+      case let .file(reference):
+        guard let preview = await SessionMediaTileLoader.load(reference, server: server, directory: directory),
+              let image = preview.image, !Task.isCancelled else { return }
+        cache.insert(SessionMediaTilePreview(image: image, duration: preview.duration), forKey: key)
+      case nil:
+        break
+      }
     }
 
     /// The sections and their items' order, without the items' content.
@@ -679,6 +850,37 @@ struct SessionMediaGrid: UIViewRepresentable {
       guard let id = dataSource?.itemIdentifier(for: indexPath), let item = itemsByID[id] else { return }
       onSelect(item)
     }
+  }
+}
+
+/// Keeps the item the reader is looking at in place when rows are prepended
+/// above it: captures its screen position and restores it after the snapshot
+/// applies. Nil at the top, where new rows should come into view above.
+@MainActor
+struct SessionMediaScrollAnchor {
+  private let id: String
+  private let screenY: CGFloat
+
+  static func capture(_ collectionView: UICollectionView, itemID: (IndexPath) -> String?) -> SessionMediaScrollAnchor? {
+    let offset = collectionView.contentOffset.y
+    guard offset > -collectionView.adjustedContentInset.top + 1 else { return nil }
+    for indexPath in collectionView.indexPathsForVisibleItems.sorted() {
+      guard let id = itemID(indexPath),
+            let attributes = collectionView.layoutAttributesForItem(at: indexPath) else { continue }
+      return SessionMediaScrollAnchor(id: id, screenY: attributes.frame.minY - offset)
+    }
+    return nil
+  }
+
+  func restore(_ collectionView: UICollectionView, indexPath: (String) -> IndexPath?) {
+    guard let path = indexPath(id),
+          let attributes = collectionView.layoutAttributesForItem(at: path) else { return }
+    let top = -collectionView.adjustedContentInset.top
+    let bottom = collectionView.contentSize.height - collectionView.bounds.height + collectionView.adjustedContentInset.bottom
+    let y = attributes.frame.minY - screenY
+    collectionView.setContentOffset(
+      CGPoint(x: collectionView.contentOffset.x, y: min(max(y, top), max(bottom, top))), animated: false
+    )
   }
 }
 

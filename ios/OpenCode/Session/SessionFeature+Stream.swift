@@ -317,8 +317,10 @@ extension SessionFeature {
       }
       let settles = settledMessageID != nil
       if settles { LabMarks.mark("stream_settled", sessionID: sessionID) }
+      let mediaLive = settles ? requestSessionMediaLiveRefresh(state) : .none
       return .merge(
         settledMessageID.map { .send(.refreshRequested(.settlement(messageID: $0))) } ?? .none,
+        mediaLive,
         retune,
         watchdog(&state)
       )
@@ -331,12 +333,13 @@ extension SessionFeature {
       return .send(.refreshRequested(.invalidation))
 
     case let .refreshRequested(reason):
+      let mediaLive = reason.triggersSessionMediaLive ? requestSessionMediaLiveRefresh(state) : .none
       guard let session = state.session else { return .none }
       let backgroundWork = refreshBackgroundWork(&state, for: reason)
       if let refresh = state.refresh {
         // A terminal page read must not be downgraded by a later part or
         // inbox invalidation while this older request is still in flight.
-        if refresh.followup == .runState { return backgroundWork }
+        if refresh.followup == .runState { return .merge(backgroundWork, mediaLive) }
         // Lifecycle duplicates coalesce into the read already in flight.
         // Only a content/run invalidation proves that read may have raced a
         // newer server mutation and therefore earns one follow-up.
@@ -355,7 +358,7 @@ extension SessionFeature {
         } else if reason.requiresFollowup {
           state.refresh?.followup = reason
         }
-        return backgroundWork
+        return .merge(backgroundWork, mediaLive)
       }
       state.nextRefreshID += 1
       let requestID = state.nextRefreshID
@@ -365,6 +368,7 @@ extension SessionFeature {
         ? beginResync(&state, refreshID: requestID)
         : .none
       return .merge(
+        mediaLive,
         cue,
         backgroundWork,
         authoritativeRefresh(
