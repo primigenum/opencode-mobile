@@ -817,6 +817,64 @@ class SessionLabTests(unittest.TestCase):
         home = self.request("/api/session?parentID=null&archived=false&order=desc&limit=50")[1]["data"]
         self.assertTrue(any(s["id"] == long for s in home))
 
+    def test_report_sessions_honour_client_ids_and_archive_like_v2(self):
+        self.select("intro")
+        client_id = "ses_0123456789abABCDEFGHIJKLMN"
+        directory = lab.approvals.DIRECTORY
+        created = self.request("/api/session", {"id": client_id, "location": {"directory": directory}})
+        self.assertEqual(created[0], 200)
+        self.assertEqual(created[1]["data"]["id"], client_id)
+        # A retried create finds the session it already made; a malformed id is refused.
+        again = self.request("/api/session", {"id": client_id, "location": {"directory": directory}})
+        self.assertEqual((again[0], again[1]["data"]["id"]), (200, client_id))
+        self.assertEqual(self.request("/api/session", {"id": "ses_short", "location": {"directory": directory}})[0], 422)
+        self.assertEqual([e for e in self.events("session.created") if e["sessionID"] == client_id], [{"sessionID": client_id}])
+        home = self.request("/api/session?parentID=null&archived=false&order=desc&limit=50")[1]["data"]
+        self.assertEqual(home[0]["id"], client_id)
+        minted = self.request("/api/session", {"location": {"directory": directory}})[1]["data"]["id"]
+        self.assertEqual(minted, "ses_lab_report_2")
+
+        path = f"/api/session/{client_id}"
+        self.assertEqual(self.request(path)[1]["data"]["id"], client_id)
+        self.assertNotIn("archived", self.request(path)[1]["data"]["time"])
+
+        self.assertEqual(self.patch(path, {"title": "Restarted"}), 204)
+        self.assertEqual(self.request(path)[1]["data"]["title"], "Restarted")
+        self.assertEqual(self.events("session.renamed")[-1], {"sessionID": client_id, "title": "Restarted"})
+
+        self.assertEqual(self.patch(path, {"archived": "yes"}), 422)
+        self.assertEqual(self.patch(path, {"archived": True}), 204)
+        self.assertIsInstance(self.request(path)[1]["data"]["time"]["archived"], int)
+        self.assertEqual(self.events("session.archived"), [{"sessionID": client_id}])
+        home = self.request("/api/session?parentID=null&archived=false&order=desc&limit=50")[1]["data"]
+        self.assertNotIn(client_id, [s["id"] for s in home])
+        archived = self.request("/api/session?parentID=null&archived=true&order=desc&limit=50")[1]["data"]
+        self.assertEqual([s["id"] for s in archived], [client_id])
+        self.assertEqual(self.patch(path, {"archived": False}), 204)
+        self.assertNotIn("archived", self.request(path)[1]["data"]["time"])
+        self.assertEqual(self.events("session.unarchived"), [{"sessionID": client_id}])
+        home = self.request("/api/session?parentID=null&archived=false&order=desc&limit=50")[1]["data"]
+        self.assertIn(client_id, [s["id"] for s in home])
+        self.assertEqual(self.request("/api/session?parentID=null&archived=true&order=desc&limit=50")[1]["data"], [])
+
+        self.assertEqual(self.delete(path), 204)
+        self.assertEqual(self.events("session.deleted"), [{"sessionID": client_id}])
+        self.assertEqual(self.request(path)[0], 404)
+        self.assertEqual(len(self.server.fixture.report_sessions), 1)
+
+    def test_info_reports_the_configured_server_version(self):
+        self.assertEqual(self.request("/api/info")[1]["version"], "session-rendering-lab")
+        versioned = lab.server(0, server_version="2.1.0")
+        thread = threading.Thread(target=versioned.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with urlopen(f"http://127.0.0.1:{versioned.server_port}/api/info", timeout=3) as response:
+                self.assertEqual(json.load(response)["version"], "2.1.0")
+        finally:
+            versioned.shutdown()
+            versioned.server_close()
+            thread.join()
+
     def test_rename_patches_the_title_and_announces_it(self):
         self.select("intro")
         self.assertEqual(self.patch(f"/api/session/{lab.ROOT}", {"title": "Renamed lab"}), 204)
