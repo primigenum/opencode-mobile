@@ -75,6 +75,8 @@ JOB_SCENARIOS = {
     "all": {"script": True, "subagent": True, "shells": (JOB_ROOT_SHELL,)},
 }
 FORK = "ses_lab_fork"
+# Client-made session IDs (`ServerID`): `ses_`, a 12-character time part and 14 random characters.
+CLIENT_SESSION_ID = r"ses_[A-Za-z0-9]{26}"
 # The session-links checkpoint: sessions a reply names by their generated IDs
 # (two roots and a subagent of another family), served by GET /api/session/<id>,
 # and an ID no session has (404).
@@ -1361,6 +1363,8 @@ class Fixture(approvals.Fixture):
         # per step, like a run taking them at its next steps.
         self.promotion_interval = 0
         self.last_promotion_at = 0
+        # What /api/info reports: `2.1.0` announces the SessionArchive capability.
+        self.server_version = "session-rendering-lab"
         # Uploads: "ok", "fail" (500 after reading), or "missing" (route and paths.tmp absent).
         self.upload_mode = "ok"
         self.upload_chunk_delay = 0
@@ -2397,8 +2401,10 @@ Check `OpenCode/SessionView.swift` alongside `ConfigPermissionV1` — **bold lea
     def report_session(self, identifier):
         info = approvals.session(identifier)
         record = self.report_sessions[identifier]
-        info.update(title=record["title"], location={"directory": record["directory"]},
-                    time={"created": record["created"], "updated": record["updated"]})
+        time_info = {"created": record["created"], "updated": record["updated"]}
+        if record.get("archived"):
+            time_info["archived"] = record["archived"]
+        info.update(title=record["title"], location={"directory": record["directory"]}, time=time_info)
         # Its project is the one at its directory, as V2 resolves it: the
         # lab's own, one of LAB_PROJECTS, or none (a folder outside them).
         if record["directory"] != approvals.DIRECTORY:
@@ -2569,15 +2575,16 @@ Check `OpenCode/SessionView.swift` alongside `ConfigPermissionV1` — **bold lea
             return {"otherSessions": copy.deepcopy(self.other_sessions)}
 
     def archived_page(self, query):
-        """V2's archived list: archived other sessions, newest first, filtered
-        by `search` and paged by `limit` and `cursor` (`archived|search|offset`)."""
+        """V2's archived list: archived created and other sessions, newest first,
+        filtered by `search` and paged by `limit` and `cursor` (`archived|search|offset`)."""
         limit = int(query.get("limit", ["50"])[0])
         if "cursor" in query:
             _, search, offset = query["cursor"][0].split("|", 2)
             offset = int(offset)
         else:
             search, offset = query.get("search", [""])[0], 0
-        rows = [self.other_session(i) for i, r in self.other_sessions.items() if r.get("archived")]
+        rows = [self.other_session(i) for i, r in self.other_sessions.items() if r.get("archived")] \
+            + [self.report_session(i) for i, r in self.report_sessions.items() if r.get("archived")]
         rows = [r for r in rows if search.lower() in r["title"].lower()]
         rows.sort(key=lambda r: r["time"]["updated"], reverse=True)
         page = rows[offset:offset + limit]
@@ -2701,8 +2708,8 @@ Check `OpenCode/SessionView.swift` alongside `ConfigPermissionV1` — **bold lea
             if path == "/api/session" and (query.get("archived", [None])[0] == "true"
                                            or query.get("cursor", [""])[0].startswith("archived|")):
                 return 200, self.archived_page(query)
-            report = re.fullmatch(r"/api/session/(ses_lab_report_\d+)(/message)?", path)
-            if report:
+            report = re.fullmatch(r"/api/session/(ses_lab_report_\d+|" + CLIENT_SESSION_ID + r")(/message)?", path)
+            if report and (report[1].startswith("ses_lab_report_") or report[1] in self.report_sessions):
                 if report[1] not in self.report_sessions:
                     return 404, {"name": "NotFoundError", "data": {"message": "Session not found"}}
                 if report[2]:
@@ -2844,7 +2851,8 @@ Check `OpenCode/SessionView.swift` alongside `ConfigPermissionV1` — **bold lea
                     entry["location"] = updated["location"]
                 if path == "/api/session" and query.get("parentID", [None])[0] == "null":
                     unarchived = query.get("archived", [None])[0] == "false"
-                    payload["data"] = [self.report_session(i) for i in reversed(self.report_sessions)] + entries \
+                    payload["data"] = [self.report_session(i) for i, r in reversed(list(self.report_sessions.items()))
+                                       if not (unarchived and r.get("archived"))] + entries \
                         + [self.other_session(i) for i, r in self.other_sessions.items() if not (unarchived and r.get("archived"))]
                     if getattr(self, "serves_mentions", False) and query.get("archived", [None])[0] == "false":
                         payload["data"] = self.mention_sessions(payload["data"], query.get("search", [""])[0])
@@ -3071,7 +3079,7 @@ Check `OpenCode/SessionView.swift` alongside `ConfigPermissionV1` — **bold lea
 
     def get_replay(self, path, query):
         if path == "/api/info":
-            info = {"version": "session-rendering-lab", "pid": self.port}
+            info = {"version": self.server_version, "pid": self.port}
             if self.upload_mode != "missing":
                 info["paths"] = {"tmp": UPLOAD_TMP}
             return 200, info
@@ -3536,7 +3544,7 @@ Check `OpenCode/SessionView.swift` alongside `ConfigPermissionV1` — **bold lea
         status, payload = super().get(path, query)
         payload = copy.deepcopy(payload)
         if path == "/api/info":
-            payload["version"] = "session-rendering-lab"
+            payload["version"] = self.server_version
             if self.upload_mode != "missing":
                 payload["paths"] = {"tmp": UPLOAD_TMP}
         if path == "/api/project":
@@ -3590,20 +3598,25 @@ Check `OpenCode/SessionView.swift` alongside `ConfigPermissionV1` — **bold lea
         return 200, {"location": {"directory": location}, "data": matched[:limit]}
 
     def report_reply(self, method, path, body):
-        """Phone Reports: create, rename, delete, and queued prompts. None when not a report route."""
+        """Phone Reports: create, rename, archive, delete, and queued prompts. None when not a report route."""
         if method == "POST" and path == "/api/session":
             directory = ((body or {}).get("location") or {}).get("directory")
             if not isinstance(directory, str):
                 return 422, {"error": "Expected {location: {directory}}"}
+            requested = (body or {}).get("id")
+            if requested is not None and not (isinstance(requested, str) and re.fullmatch(CLIENT_SESSION_ID, requested)):
+                return 422, {"error": "Expected {id: ses_<26 characters>}"}
             with self.condition:
-                identifier = f"ses_lab_report_{len(self.report_sessions) + 1}"
+                if requested is not None and requested in self.report_sessions:
+                    return 200, {"data": self.report_session(requested)}
+                identifier = requested or f"ses_lab_report_{len(self.report_sessions) + 1}"
                 while identifier in self.report_sessions:
                     identifier += "0"
                 now = int(time.time() * 1000)
                 self.report_sessions[identifier] = {"title": "New session", "directory": directory, "created": now, "updated": now}
                 self.push("session.created", {"sessionID": identifier})
                 return 200, {"data": self.report_session(identifier)}
-        match = re.fullmatch(r"/api/session/(ses_lab_report_\d+)(/prompt|/model)?", path)
+        match = re.fullmatch(r"/api/session/(ses_lab_report_\d+|" + CLIENT_SESSION_ID + r")(/prompt|/model)?", path)
         if not match:
             return None
         with self.condition:
@@ -3611,11 +3624,19 @@ Check `OpenCode/SessionView.swift` alongside `ConfigPermissionV1` — **bold lea
                 return 404, {"name": "NotFoundError", "data": {"message": "Session not found"}}
             record = self.report_sessions[match[1]]
             if method == "PATCH" and not match[2]:
-                if set(body or {}) != {"title"}:
-                    return 422, {"error": "Expected {title: string}"}
-                record["title"] = body["title"]
-                self.push("session.renamed", {"sessionID": match[1], "title": body["title"]})
-                return 204, None
+                fields = set(body or {})
+                if fields == {"title"}:
+                    record["title"] = body["title"]
+                    self.push("session.renamed", {"sessionID": match[1], "title": body["title"]})
+                    return 204, None
+                if fields == {"archived"} and type(body["archived"]) is bool:
+                    if bool(record.get("archived")) != body["archived"]:
+                        now = int(time.time() * 1000)
+                        record["updated"] = now
+                        record["archived"] = now if body["archived"] else None
+                        self.push("session.archived" if body["archived"] else "session.unarchived", {"sessionID": match[1]})
+                    return 204, None
+                return 422, {"error": "Expected {title: string} or {archived: boolean}"}
             if method == "DELETE" and not match[2]:
                 del self.report_sessions[match[1]]
                 self.push("session.deleted", {"sessionID": match[1]})
@@ -6862,7 +6883,7 @@ class Handler(approvals.Handler):
             self.respond(400, {"error": str(error)})
 
 
-def server(port):
+def server(port, server_version="session-rendering-lab"):
     result = ThreadingHTTPServer(("127.0.0.1", port), Handler)
     result.daemon_threads = True
     # The `images` checkpoint's renders take about a second each to make;
@@ -6872,6 +6893,7 @@ def server(port):
     ).start()
     result.fixture = Fixture()
     result.fixture.port = port
+    result.fixture.server_version = server_version
     result.live = LiveView()
     return result
 
@@ -6900,6 +6922,8 @@ def main():
     serve.add_argument("--speed", type=float, default=1.0, help="Replay speed multiplier (e.g. 0.5, 1, 2, 4)")
     serve.add_argument("--loop", action="store_true", help="Loop the workload recording continuously")
     serve.add_argument("--no-autostart", action="store_true", help="Load the recording at t=0 without starting the stream until /lab/replay")
+    serve.add_argument("--server-version", default="session-rendering-lab",
+                       help="Version /api/info reports (e.g. 2.1.0 to announce SessionArchive)")
     sub.add_parser("list", help="List available checkpoints")
     sub.add_parser("state", help="Read current checkpoint and request receipts as JSON")
     select = sub.add_parser("show", help="Render a checkpoint")
@@ -6923,7 +6947,7 @@ def main():
         print(json.dumps(STEPS, indent=2))
         return
     if args.command == "serve":
-        instance = server(args.port)
+        instance = server(args.port, server_version=args.server_version)
         instance.fixture.device = args.device
         if args.replay or args.checkpoint == "replay":
             instance.fixture.control_replay({
